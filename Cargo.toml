@@ -8,7 +8,9 @@ description = "Native IGMP multicast RTP L16 audio broadcaster for Public Addres
 anyhow = "1.0"
 cpal = "0.15"
 crossbeam-channel = "0.5"
-dark-light = "2.0"
+# dark-light 2.x pulls the discontinued async-std (RUSTSEC-2025-0052); 3.0 uses
+# plain futures instead. Same detect()/Mode API.
+dark-light = "3.0"
 directories = "5.0"
 ffmpeg-sidecar = "2.7.0"
 get_if_addrs = "0.5"
