@@ -106,12 +106,16 @@ mod tests {
     }
 
     #[test]
-    fn reports_error_for_non_audio_file() {
+    fn reports_error_for_non_audio_and_missing_files() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("not-audio.wav");
-        std::fs::write(&path, b"not a wav").unwrap();
+        let bad = dir.path().join("not-audio.wav");
+        std::fs::write(&bad, b"not a wav").unwrap();
 
-        assert!(decode_file_to_profile(&path, AudioProfile::default()).is_err());
+        assert!(decode_file_to_profile(&bad, AudioProfile::default()).is_err());
+        assert!(
+            decode_file_to_profile(&dir.path().join("missing.wav"), AudioProfile::default())
+                .is_err()
+        );
     }
 
     fn write_pcm16_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[i16]) {

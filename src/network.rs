@@ -89,6 +89,20 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn formats_interface_and_lists_sorted_ipv4_interfaces() {
+        let iface = NetworkInterface {
+            name: "eth0".to_string(),
+            addr: Ipv4Addr::new(10, 0, 0, 5),
+        };
+        assert_eq!(iface.to_string(), "eth0 (10.0.0.5)");
+
+        let list = ipv4_interfaces();
+        assert!(list
+            .windows(2)
+            .all(|w| (w[0].name.as_str(), w[0].addr) <= (w[1].name.as_str(), w[1].addr)));
+    }
+
+    #[test]
     #[ignore = "requires local multicast loopback support on the host network stack"]
     fn sends_packet_to_joined_multicast_group() {
         let group = Ipv4Addr::new(239, 10, 10, 250);

@@ -247,153 +247,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_default_audio_filter() {
-        let settings = ConverterSettings::default();
+    fn builds_audio_filter_ffmpeg_args_and_output_paths() {
+        let base = "adelay=150:all=1,volume=-6dB,afade=t=in:st=0.15:d=0.10";
+        let defaults = ConverterSettings::default();
+        assert_eq!(build_audio_filter(&defaults), base);
 
-        assert_eq!(
-            build_audio_filter(&settings),
-            "adelay=150:all=1,volume=-6dB,afade=t=in:st=0.15:d=0.10"
-        );
-    }
-
-    #[test]
-    fn appends_band_limit_when_set() {
-        let settings = ConverterSettings {
+        let custom = ConverterSettings {
+            codec: "pcm_s24le".into(),
             highpass_hz: Some(50),
             lowpass_hz: Some(18_000),
-            ..ConverterSettings::default()
+            ..defaults.clone()
         };
-
-        assert_eq!(
-            build_audio_filter(&settings),
-            "adelay=150:all=1,volume=-6dB,afade=t=in:st=0.15:d=0.10,highpass=f=50,lowpass=f=18000"
-        );
-    }
-
-    #[test]
-    fn passes_s24le_codec_into_args() {
-        let settings = ConverterSettings {
-            codec: "pcm_s24le".to_string(),
-            ..ConverterSettings::default()
-        };
-        let args = build_ffmpeg_args(
-            Path::new("/tmp/in.mp3"),
+        let args: Vec<String> = build_ffmpeg_args(
+            Path::new("/tmp/in file.mp3"),
             Path::new("/tmp/out.wav"),
-            &settings,
+            &custom,
         )
-        .unwrap();
-        let display: Vec<String> = args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-
-        let codec_index = display.iter().position(|arg| arg == "-c:a").unwrap();
-        assert_eq!(display[codec_index + 1], "pcm_s24le");
-    }
-
-    #[test]
-    fn builds_required_ffmpeg_args() {
-        let settings = ConverterSettings::default();
-        let args = build_ffmpeg_args(
-            Path::new("/tmp/input file.mp3"),
-            Path::new("/tmp/Tan_Man_Jeevan_PAS_SAFE_FINAL.wav"),
-            &settings,
-        )
-        .unwrap();
-        let display_args: Vec<String> = args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-
+        .unwrap()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        let expected_af = format!("{base},highpass=f=50,lowpass=f=18000");
         assert_eq!(
-            display_args,
-            vec![
+            args,
+            [
                 "-y",
                 "-i",
-                "/tmp/input file.mp3",
+                "/tmp/in file.mp3",
                 "-map",
                 "0:a:0",
                 "-vn",
                 "-sn",
                 "-dn",
                 "-af",
-                "adelay=150:all=1,volume=-6dB,afade=t=in:st=0.15:d=0.10",
+                &expected_af,
                 "-ar",
                 "44100",
                 "-ac",
                 "2",
                 "-c:a",
-                "pcm_s16le",
+                "pcm_s24le",
                 "-f",
                 "wav",
-                "/tmp/Tan_Man_Jeevan_PAS_SAFE_FINAL.wav",
+                "/tmp/out.wav",
             ]
         );
-    }
 
-    #[test]
-    fn derives_default_output_path_from_input_name() {
-        let settings = ConverterSettings::default();
-
-        let path = default_output_path(Path::new("/tmp/Tan_Man_Jeevan.mp3"), &settings);
-
+        let bad = ConverterSettings {
+            channels: 9,
+            ..defaults.clone()
+        };
+        assert!(build_ffmpeg_args(Path::new("/tmp/a"), Path::new("/tmp/b"), &bad).is_err());
         assert_eq!(
-            path,
-            PathBuf::from("/tmp/Tan_Man_Jeevan_PAS_SAFE_FINAL.wav")
+            default_output_path(Path::new("/tmp/clip.mp3"), &defaults),
+            PathBuf::from("/tmp/clip_PAS_SAFE_FINAL.wav")
+        );
+        assert_eq!(
+            default_output_path(Path::new("/tmp/   .wav"), &defaults),
+            PathBuf::from("/tmp/converted_PAS_SAFE_FINAL.wav")
         );
     }
 
-    // --- format_db / trim_float unit tests ---
-
     #[test]
-    fn format_db_exact_integer() {
-        // Integer-valued floats should produce no decimal point.
-        assert_eq!(format_db(0.0), "0");
-        assert_eq!(format_db(-6.0), "-6");
-        assert_eq!(format_db(12.0), "12");
-    }
+    fn convert_audio_guards_and_formatting_helpers() {
+        let bad = ConverterSettings {
+            delay_ms: 99_999,
+            ..ConverterSettings::default()
+        };
+        assert!(convert_audio("/tmp/a.wav".into(), "/tmp/b.wav".into(), bad).is_err());
+        let err = convert_audio(
+            "/tmp/pas_broadcaster_missing_input.wav".into(),
+            "/tmp/b.wav".into(),
+            ConverterSettings::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("input file does not exist"));
 
-    #[test]
-    fn format_db_negative_db() {
-        // Non-integer negative values.
-        assert_eq!(format_db(-0.5), "-0.5");
-        assert_eq!(format_db(-3.75), "-3.75");
-    }
-
-    #[test]
-    fn format_db_trims_trailing_zeros() {
-        // A value like -1.50 should become "-1.5".
-        assert_eq!(format_db(-1.5), "-1.5");
-        // A value like 1.10 (after two-decimal formatting) should become "1.1".
-        assert_eq!(format_db(1.1_f32), "1.1");
-    }
-
-    #[test]
-    fn format_db_near_integer_rounds() {
-        // 2.9999998 rounds to 3 and should format as "3".
-        let nearly_three = 3.0_f32 - f32::EPSILON;
-        let result = format_db(nearly_three);
-        // The result is either "3" (exact integer path) or "3" (trim removes ".00").
-        assert!(result == "3" || result.starts_with("3"), "got: {result}");
-    }
-
-    #[test]
-    fn trim_float_removes_trailing_zeros_and_dot() {
-        assert_eq!(trim_float("1.00".to_string()), "1");
-        assert_eq!(trim_float("1.50".to_string()), "1.5");
-        assert_eq!(trim_float("0.10".to_string()), "0.1");
-        assert_eq!(trim_float("42.00".to_string()), "42");
-    }
-
-    #[test]
-    fn trim_float_leaves_integer_strings_unchanged() {
-        assert_eq!(trim_float("5".to_string()), "5");
-        assert_eq!(trim_float("-3".to_string()), "-3");
-    }
-
-    #[test]
-    fn trim_float_leaves_already_trimmed_fraction_unchanged() {
-        assert_eq!(trim_float("1.5".to_string()), "1.5");
-        assert_eq!(trim_float("-0.25".to_string()), "-0.25");
+        for (v, want) in [
+            (0.0, "0"),
+            (-6.0, "-6"),
+            (12.0, "12"),
+            (-0.5, "-0.5"),
+            (-3.75, "-3.75"),
+            (-1.5, "-1.5"),
+            (1.1_f32, "1.1"),
+            (3.0_f32 - f32::EPSILON, "3"),
+        ] {
+            assert_eq!(format_db(v), want);
+        }
+        for (raw, want) in [
+            ("1.00", "1"),
+            ("1.50", "1.5"),
+            ("0.10", "0.1"),
+            ("5", "5"),
+            ("-0.25", "-0.25"),
+        ] {
+            assert_eq!(trim_float(raw.into()), want);
+        }
+        for (ff, app) in [
+            (FfmpegLogLevel::Info, AppLogLevel::Info),
+            (FfmpegLogLevel::Warning, AppLogLevel::Warning),
+            (FfmpegLogLevel::Error, AppLogLevel::Error),
+            (FfmpegLogLevel::Fatal, AppLogLevel::Error),
+            (FfmpegLogLevel::Unknown, AppLogLevel::Info),
+        ] {
+            assert_eq!(map_ffmpeg_log_level(ff), app);
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        push_log(&logs, ConverterLog::info("a"));
+        push_log(&logs, ConverterLog::warning("b"));
+        push_log(&logs, ConverterLog::error("c"));
+        assert_eq!(logs.lock().unwrap().len(), 3);
     }
 }

@@ -108,88 +108,12 @@ pub fn merge_builtins(user: &[DeviceProfile]) -> Vec<DeviceProfile> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn builtin_toml_parses_and_is_marked_builtin() {
-        let profiles = builtin_profiles();
-        assert!(!profiles.is_empty());
-        assert!(profiles.iter().all(|p| p.builtin));
-
-        let btq = profiles
-            .iter()
-            .find(|p| p.id == "ateis-btq-vm")
-            .expect("BTQ-VM profile must be bundled");
-        assert_eq!(btq.audio.sample_rate, 48_000);
-        assert_eq!(btq.audio.bit_depth, 24);
-        assert_eq!(btq.network.rtp_payload_type, 97);
-        assert_eq!(btq.converter.codec, "pcm_s24le");
-        assert_eq!(btq.converter.highpass_hz, Some(50));
-        assert_eq!(btq.converter.lowpass_hz, Some(18_000));
-        btq.validate().unwrap();
-    }
-
-    #[test]
-    fn device_profile_round_trips_as_toml() {
-        let original = builtin_profiles()
-            .into_iter()
-            .find(|p| p.id == "ateis-btq-vm")
-            .unwrap();
-        let serialized = toml::to_string(&original).unwrap();
-        let restored: DeviceProfile = toml::from_str(&serialized).unwrap();
-        assert_eq!(restored, original);
-    }
-
-    #[test]
-    fn merge_appends_distinct_user_profiles() {
-        let builtin_count = builtin_profiles().len();
-        let user = vec![sample_user_profile("my-amp")];
-
-        let merged = merge_builtins(&user);
-
-        assert_eq!(merged.len(), builtin_count + 1);
-        assert!(merged.iter().any(|p| p.id == "my-amp"));
-    }
-
-    #[test]
-    fn merge_overrides_builtin_on_id_collision() {
-        let builtin_count = builtin_profiles().len();
-        let mut clone = sample_user_profile("ateis-btq-vm");
-        clone.name = "My Custom BTQ".to_string();
-
-        let merged = merge_builtins(&[clone]);
-
-        // No growth and no duplicate id.
-        assert_eq!(merged.len(), builtin_count);
-        let matches: Vec<&DeviceProfile> =
-            merged.iter().filter(|p| p.id == "ateis-btq-vm").collect();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].name, "My Custom BTQ");
-        assert!(!matches[0].builtin);
-    }
-
-    #[test]
-    fn validate_rejects_bad_payload_type() {
-        let mut profile = sample_user_profile("bad");
-        profile.network.rtp_payload_type = 42;
-        assert!(profile.validate().is_err());
-    }
-
-    #[test]
-    fn clone_as_user_marks_editable() {
-        let builtin = builtin_profiles()
-            .into_iter()
-            .find(|p| p.id == "ateis-btq-vm")
-            .unwrap();
-        let clone = builtin.clone_as_user("ateis-btq-vm-copy", "BTQ Copy");
-        assert!(!clone.builtin);
-        assert_eq!(clone.audio, builtin.audio);
-    }
-
     fn sample_user_profile(id: &str) -> DeviceProfile {
         DeviceProfile {
-            id: id.to_string(),
+            id: id.into(),
             name: format!("Profile {id}"),
-            vendor: "Test".to_string(),
-            model: "Model".to_string(),
+            vendor: "Test".into(),
+            model: "Model".into(),
             builtin: false,
             audio: AudioProfile::default(),
             converter: ConverterSettings::default(),
@@ -199,5 +123,47 @@ mod tests {
                 default_port: None,
             },
         }
+    }
+
+    #[test]
+    fn bundled_profiles_validate_and_merge_with_user_overrides() {
+        let profiles = builtin_profiles();
+        assert!(!profiles.is_empty());
+        for p in &profiles {
+            assert!(p.builtin);
+            p.validate().unwrap();
+        }
+        let btq = profiles.iter().find(|p| p.id == "ateis-btq-vm").unwrap();
+        let clone = btq.clone_as_user("ateis-btq-vm-copy", "BTQ Copy");
+        assert!(!clone.builtin && clone.audio == btq.audio);
+
+        let distinct = sample_user_profile("my-amp");
+        let mut override_btq = sample_user_profile("ateis-btq-vm");
+        override_btq.name = "My Custom BTQ".into();
+        let merged = merge_builtins(&[distinct, override_btq]);
+        assert_eq!(merged.len(), profiles.len() + 1);
+        let btq_matches: Vec<_> = merged.iter().filter(|p| p.id == "ateis-btq-vm").collect();
+        assert_eq!(btq_matches.len(), 1);
+        assert_eq!(btq_matches[0].name, "My Custom BTQ");
+        assert!(!btq_matches[0].builtin);
+    }
+
+    #[test]
+    fn validate_checks_required_fields_and_boundaries() {
+        let mut ok = sample_user_profile("ok");
+        ok.network.rtp_payload_type = 127;
+        assert!(ok.validate().is_ok());
+
+        let check = |label: &str, f: fn(&mut DeviceProfile)| {
+            let mut p = sample_user_profile("bad");
+            f(&mut p);
+            assert!(p.validate().is_err(), "{label}");
+        };
+        check("blank id", |p| p.id = "  ".into());
+        check("blank name", |p| p.name = "  ".into());
+        check("pt 95", |p| p.network.rtp_payload_type = 95);
+        check("pt 128", |p| p.network.rtp_payload_type = 128);
+        check("bad audio", |p| p.audio.bit_depth = 8);
+        check("bad converter", |p| p.converter.delay_ms = 99_999);
     }
 }

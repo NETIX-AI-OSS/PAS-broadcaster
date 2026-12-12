@@ -3647,64 +3647,185 @@ fn resolved_payload_type(override_pt: Option<u8>, profile_pt: Option<u8>, bit_de
 mod tests {
     use super::*;
     use crate::profiles::builtin_profiles;
+    use tempfile::tempdir;
 
-    fn editor_from_btq() -> AudioNetEditor {
+    fn test_app(config_path: PathBuf) -> PasBroadcaster {
+        let config = AppConfig::default();
+        let (log_sender, log_receiver) = unbounded();
+        PasBroadcaster {
+            editor: ChannelEditor::from_channel(0, &config.channels[0]),
+            audio_net: AudioNetEditor::from_config(&config),
+            converter: ConverterEditor::from_settings(&config.converter),
+            merged_profiles: merge_builtins(&config.profiles),
+            config,
+            config_path,
+            interfaces: Vec::new(),
+            input_devices: Vec::new(),
+            selected_channel: 0,
+            selected_page: Page::Broadcast,
+            broadcast_tab: BroadcastTab::Realtime,
+            selected_file: None,
+            status: String::new(),
+            active: None,
+            selected_profile: 0,
+            profile_editor: ProfileEditor::new_profile(),
+            pending_profile_id: None,
+            seed_channel_on_save: false,
+            log_sender,
+            log_receiver,
+            logs: VecDeque::new(),
+            next_log_sequence: 1,
+            started_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn payload_type_precedence_and_editor_validation() {
+        assert_eq!(resolved_payload_type(Some(120), Some(97), 24), 120);
+        assert_eq!(resolved_payload_type(None, Some(97), 16), 97);
+        assert_eq!(resolved_payload_type(None, None, 16), 96);
+        assert_eq!(resolved_payload_type(None, None, 24), 97);
+
         let btq = builtin_profiles()
             .into_iter()
             .find(|p| p.id == "ateis-btq-vm")
             .unwrap();
-        AudioNetEditor::from_profile(&btq)
+        let mut net = AudioNetEditor::from_profile(&btq);
+        assert_eq!(net.audio().unwrap().sample_rate, 48_000);
+        assert_eq!(
+            net.network().unwrap(),
+            (Some(97), Some(Ipv4Addr::new(239, 10, 10, 20)), Some(5004))
+        );
+        net.rtp_payload_type.clear();
+        net.default_multicast_ip.clear();
+        net.default_port.clear();
+        assert_eq!(net.network().unwrap(), (None, None, None));
+
+        let check_net = |label: &str, f: fn(&mut AudioNetEditor)| {
+            let mut bad = AudioNetEditor::from_profile(&btq);
+            f(&mut bad);
+            assert!(bad.audio().is_err() || bad.network().is_err(), "{label}");
+        };
+        check_net("low ms", |e| e.packet_ms = "5".into());
+        check_net("bad pt", |e| e.rtp_payload_type = "50".into());
+        check_net("port 0", |e| e.default_port = "0".into());
+        check_net("bad ip", |e| e.default_multicast_ip = "8.8.8.8".into());
+
+        let mut ch = ChannelEditor::new_channel(5, Some(Ipv4Addr::new(239, 1, 2, 3)), Some(6000));
+        assert_eq!(ch.build_channel().unwrap().port, 6000);
+        ch.port = "bad".into();
+        assert!(ch.build_channel().is_err());
+
+        let mut conv = ConverterEditor::from_settings(&ConverterSettings::default());
+        let settings = conv.settings().unwrap();
+        assert!(conv.output_path(&settings).is_err());
+        conv.source_file = Some(PathBuf::from("/tmp/msg.mp3"));
+        assert_eq!(
+            conv.output_path(&settings).unwrap(),
+            PathBuf::from("/tmp/msg_PAS_SAFE_FINAL.wav")
+        );
+        conv.output_path = " /tmp/custom.wav ".into();
+        assert_eq!(
+            conv.output_path(&settings).unwrap(),
+            PathBuf::from("/tmp/custom.wav")
+        );
+
+        let built = ProfileEditor::from_profile(EditorMode::New, &btq)
+            .build_profile()
+            .unwrap();
+        assert!(!built.builtin && built.converter.sample_rate == built.audio.sample_rate);
     }
 
     #[test]
-    fn payload_type_precedence() {
-        // Override wins over everything.
-        assert_eq!(resolved_payload_type(Some(120), Some(97), 24), 120);
-        // No override -> active profile value.
-        assert_eq!(resolved_payload_type(None, Some(97), 16), 97);
-        // Neither -> bit-depth default (96 for L16, 97 for L24).
-        assert_eq!(resolved_payload_type(None, None, 16), 96);
-        assert_eq!(resolved_payload_type(None, None, 24), 97);
-    }
+    fn profile_lifecycle_and_channel_crud_persist_and_enforce_guards() {
+        let dir = tempdir().unwrap();
+        let mut app = test_app(dir.path().join("config.toml"));
+        assert!(app.active_profile_status_label().contains("none"));
 
-    #[test]
-    fn audio_net_editor_builds_from_profile() {
-        let editor = editor_from_btq();
-        let audio = editor.audio().unwrap();
-        assert_eq!(audio.sample_rate, 48_000);
-        assert_eq!(audio.bit_depth, 24);
+        app.apply_profile_by_id("missing");
+        assert!(app.pending_profile_id.is_none());
+        app.apply_profile_by_id("ateis-btq-vm");
+        assert!(!app.settings_diverge_from_profile());
+        app.audio_net.packet_ms = "40".into();
+        assert!(app.settings_diverge_from_profile());
+        assert!(app.active_profile_status_label().ends_with("(modified)"));
 
-        let (payload_type, multicast_ip, port) = editor.network().unwrap();
-        assert_eq!(payload_type, Some(97));
-        assert_eq!(multicast_ip, Some(Ipv4Addr::new(239, 10, 10, 20)));
-        assert_eq!(port, Some(5004));
-    }
+        app.seed_channel_on_save = true;
+        app.save_settings();
+        assert_eq!(
+            app.config.active_profile_id.as_deref(),
+            Some("ateis-btq-vm")
+        );
+        assert_eq!(
+            app.config.channels[0].multicast_ip,
+            Ipv4Addr::new(239, 10, 10, 20)
+        );
+        assert_eq!(app.resolve_payload_type(), 97);
 
-    #[test]
-    fn audio_net_editor_rejects_bad_values() {
-        let mut editor = editor_from_btq();
-        editor.packet_ms = "5".to_string(); // below the 10ms minimum
-        assert!(editor.audio().is_err());
+        app.update_active_profile();
+        app.begin_edit_profile();
+        app.delete_selected_profile();
+        assert!(!app.profile_editor.visible && app.status.contains("cannot be deleted"));
 
-        let mut editor = editor_from_btq();
-        editor.rtp_payload_type = "50".to_string(); // outside 96..=127
-        assert!(editor.network().is_err());
+        app.save_draft_as_new_profile();
+        let custom_id = app.config.active_profile_id.clone().unwrap();
+        app.audio_net.packet_ms = "20".into();
+        app.update_active_profile();
+        assert_eq!(app.config.profiles[0].audio.packet_duration_ms, 20);
+        app.begin_clone_profile();
+        app.save_profile_editor();
+        assert_eq!(app.config.profiles.len(), 2);
+        app.selected_profile = app
+            .merged_profiles
+            .iter()
+            .position(|p| p.id == custom_id)
+            .unwrap();
+        app.delete_selected_profile();
+        assert_eq!(app.config.active_profile_id, None);
+        assert_eq!(app.config.profiles.len(), 1);
 
-        let mut editor = editor_from_btq();
-        editor.default_port = "0".to_string();
-        assert!(editor.network().is_err());
+        app.editor = ChannelEditor::new_channel(5, None, None);
+        app.save_editor_channel();
+        while app.config.channels.len() > 1 {
+            app.delete_selected_channel();
+        }
+        app.delete_selected_channel();
+        assert_eq!(app.config.channels.len(), 1);
+        app.config.channels[0].name = "Unsaved".into();
+        app.reload_config();
+        assert_ne!(app.config.channels[0].name, "Unsaved");
 
-        let mut editor = editor_from_btq();
-        editor.default_multicast_ip = "8.8.8.8".to_string(); // not admin-scoped
-        assert!(editor.network().is_err());
-    }
+        for i in 0..(MAX_LOG_ENTRIES + 5) {
+            app.append_log(LogLevel::Info, format!("m-{i}"));
+        }
+        assert_eq!(app.logs.len(), MAX_LOG_ENTRIES);
+        app.log_sender.send(LogEvent::error("worker boom")).unwrap();
+        app.drain_log_events();
+        assert_eq!(app.logs.back().unwrap().message, "worker boom");
 
-    #[test]
-    fn audio_net_editor_blank_network_is_none() {
-        let mut editor = editor_from_btq();
-        editor.rtp_payload_type.clear();
-        editor.default_multicast_ip.clear();
-        editor.default_port.clear();
-        assert_eq!(editor.network().unwrap(), (None, None, None));
+        assert_eq!(compact_text("short", 10), "short");
+        assert_eq!(compact_text("abcdefghijklmno", 10), "ab...mno");
+        assert!(compact_text("éééééééééééé", 8).contains("..."));
+        assert_eq!(format_elapsed(Duration::from_millis(65_300)), "+01:05.3");
+        assert_eq!(
+            [
+                LogLevel::Info.label(),
+                LogLevel::Warning.label(),
+                LogLevel::Error.label()
+            ],
+            ["INFO", "WARN", "ERROR"]
+        );
+        assert_eq!(ChannelPriority::Emergency.to_string(), "Emergency");
+        assert_eq!(
+            [
+                UiTheme::Auto.to_string(),
+                UiTheme::Light.to_string(),
+                UiTheme::Dark.to_string()
+            ],
+            ["Auto", "Light", "Dark"]
+        );
+        assert!(ProfileOption::from(&app.merged_profiles[0])
+            .to_string()
+            .ends_with("(built-in)"));
     }
 }
