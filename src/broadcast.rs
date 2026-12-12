@@ -247,47 +247,67 @@ fn emit_log(log_sender: &Sender<LogEvent>, event: LogEvent) {
 
 #[cfg(test)]
 mod tests {
-    use crate::audio::AudioProfile;
+    use super::*;
+    use crate::log::LogLevel;
+    use crossbeam_channel::unbounded;
 
-    /// Compute the expected packet count the same way `send_samples` does.
-    fn expected_packets(sample_len: usize, samples_per_packet: usize) -> usize {
-        sample_len.div_ceil(samples_per_packet)
+    #[test]
+    fn source_descriptions_and_emit_log_handle_all_variants() {
+        assert_eq!(
+            BroadcastSource::File(PathBuf::from("/tmp/alert.wav")).description(),
+            "file /tmp/alert.wav"
+        );
+        assert_eq!(
+            BroadcastSource::Microphone {
+                input_device_name: Some("USB Mic".into())
+            }
+            .description(),
+            "microphone 'USB Mic'"
+        );
+        assert_eq!(
+            BroadcastSource::Microphone {
+                input_device_name: None
+            }
+            .description(),
+            "default microphone"
+        );
+
+        let (tx, rx) = bounded(1);
+        emit_log(&tx, LogEvent::info("first"));
+        emit_log(&tx, LogEvent::error("dropped-full"));
+        assert_eq!(rx.try_recv().unwrap().message, "first");
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        emit_log(&tx, LogEvent::warning("dropped-closed"));
     }
 
     #[test]
-    fn total_packets_matches_divceil() {
-        let profile = AudioProfile::default(); // 16 kHz, 1ch, 20 ms
-        let spp = profile.samples_per_packet(); // 320
-
-        // Exact multiple.
-        assert_eq!(expected_packets(320, spp), 1);
-        assert_eq!(expected_packets(640, spp), 2);
-
-        // Non-exact, last chunk is smaller than a full packet.
-        assert_eq!(expected_packets(321, spp), 2);
-        assert_eq!(expected_packets(319, spp), 1);
-
-        // Empty slice.
-        assert_eq!(expected_packets(0, spp), 0);
-    }
-
-    #[test]
-    fn total_packets_agrees_with_chunks_len_for_exact_multiples() {
+    fn send_samples_handles_empty_input_and_early_stop() {
         let profile = AudioProfile::default();
-        let spp = profile.samples_per_packet();
+        let sender = MulticastSender::new(Ipv4Addr::new(239, 10, 10, 250), 5004, None).unwrap();
+        let mut packetizer = RtpPacketizer::new_for_test(profile, 1, 0, 1);
 
-        for n in [0, 1, 2, 5, 10] {
-            let sample_len = n * spp;
-            let via_divceil = sample_len.div_ceil(spp);
-            let via_chunks = if sample_len == 0 {
-                0
-            } else {
-                vec![0.0f32; sample_len].chunks(spp).len()
-            };
-            assert_eq!(
-                via_divceil, via_chunks,
-                "mismatch at sample_len={sample_len}"
-            );
-        }
+        let (_stop_tx, stop_rx) = bounded::<()>(1);
+        let (log_tx, log_rx) = unbounded();
+        send_samples(&[], profile, &sender, &mut packetizer, &stop_rx, &log_tx).unwrap();
+        let ev = log_rx.try_recv().unwrap();
+        assert_eq!(ev.level, LogLevel::Info);
+        assert!(ev.message.contains("sent 0 packet(s)"));
+
+        let (stop_tx, stop_rx) = bounded::<()>(1);
+        stop_tx.send(()).unwrap();
+        let samples = vec![0.0; profile.samples_per_packet() + 1];
+        send_samples(
+            &samples,
+            profile,
+            &sender,
+            &mut packetizer,
+            &stop_rx,
+            &log_tx,
+        )
+        .unwrap();
+        let ev = log_rx.try_recv().unwrap();
+        assert_eq!(ev.level, LogLevel::Warning);
+        assert!(ev.message.contains("0/2 packet(s)"));
     }
 }

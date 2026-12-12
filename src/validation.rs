@@ -31,20 +31,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_admin_scoped_multicast() {
-        assert_eq!(
-            parse_admin_multicast("239.10.10.1").unwrap(),
-            Ipv4Addr::new(239, 10, 10, 1)
-        );
+    fn parses_admin_multicast_boundaries_and_rejects_invalid() {
+        for (input, expected) in [
+            ("239.0.0.0", Ipv4Addr::new(239, 0, 0, 0)),
+            ("239.10.10.1", Ipv4Addr::new(239, 10, 10, 1)),
+            ("239.255.255.255", Ipv4Addr::new(239, 255, 255, 255)),
+        ] {
+            assert_eq!(parse_admin_multicast(input).unwrap(), expected);
+        }
+
+        for invalid in [
+            "",
+            "not-an-ip",
+            "192.168.1.10",
+            "224.0.0.1",
+            "238.255.255.255",
+            "240.0.0.0",
+        ] {
+            assert!(parse_admin_multicast(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
-    fn rejects_non_multicast() {
-        assert!(parse_admin_multicast("192.168.1.10").is_err());
-    }
-
-    #[test]
-    fn rejects_global_multicast() {
-        assert!(parse_admin_multicast("224.0.0.1").is_err());
+    fn validates_port_range() {
+        assert!(validate_port(0).is_err());
+        for valid in [1, 5004, u16::MAX] {
+            assert!(validate_port(valid).is_ok(), "{valid}");
+        }
     }
 }

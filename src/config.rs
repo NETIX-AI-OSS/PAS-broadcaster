@@ -441,175 +441,23 @@ fn default_ui_theme() -> UiTheme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profiles::{DeviceProfile, NetworkDefaults};
     use tempfile::tempdir;
 
-    #[test]
-    fn default_config_has_four_channels() {
-        let config = AppConfig::default();
-        assert_eq!(config.channels.len(), 4);
-        assert_eq!(config.channels[3].priority, ChannelPriority::Emergency);
+    fn minimal_toml(version: u32, theme: &str) -> String {
+        format!(
+            "version = {version}\ninput_device_name = \"Built-in\"\n\
+            [audio]\nsample_rate = 16000\nchannels = 1\nbit_depth = 16\npacket_duration_ms = 20\n\
+            [ui]\n{theme}latch_live = false\n\
+            [[channels]]\nid = \"c1\"\nname = \"General\"\nmulticast_ip = \"239.10.10.1\"\n\
+            port = 5004\nenabled = true\npriority = \"normal\"\n"
+        )
     }
 
-    #[test]
-    fn config_round_trips_as_toml() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let config = AppConfig::default();
-
-        save_to_path(&config, &path).unwrap();
-        let loaded = load_from_path(&path).unwrap();
-
-        assert_eq!(loaded, config);
-    }
-
-    #[test]
-    fn config_without_converter_uses_defaults() {
-        let toml = r#"
-version = 2
-input_device_name = "Built-in"
-
-[audio]
-sample_rate = 16000
-channels = 1
-bit_depth = 16
-packet_duration_ms = 20
-
-[ui]
-theme = "auto"
-latch_live = false
-
-[[channels]]
-id = "channel-1"
-name = "General Announcement"
-multicast_ip = "239.10.10.1"
-port = 5004
-enabled = true
-priority = "normal"
-"#;
-
-        let config: AppConfig = toml::from_str(toml).unwrap();
-
-        assert_eq!(config.converter, ConverterSettings::default());
-        validate_config(&config).unwrap();
-    }
-
-    #[test]
-    fn config_without_ui_theme_is_rejected() {
-        let toml = r#"
-version = 2
-input_device_name = "Built-in"
-
-[audio]
-sample_rate = 16000
-channels = 1
-bit_depth = 16
-packet_duration_ms = 20
-
-[ui]
-latch_live = false
-
-[[channels]]
-id = "channel-1"
-name = "General Announcement"
-multicast_ip = "239.10.10.1"
-port = 5004
-enabled = true
-priority = "normal"
-"#;
-
-        assert!(toml::from_str::<AppConfig>(toml).is_err());
-    }
-
-    #[test]
-    fn malformed_config_errors() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        fs::write(&path, "this is not toml =").unwrap();
-
-        assert!(load_from_path(&path).is_err());
-    }
-
-    #[test]
-    fn rejects_channel_with_empty_name() {
-        let mut config = AppConfig::default();
-        config.channels[0].name = "   ".to_string();
-
-        let error = validate_config(&config).unwrap_err().to_string();
-
-        assert!(error.contains("invalid channel"));
-    }
-
-    #[test]
-    fn rejects_channel_outside_admin_multicast_range() {
-        let mut config = AppConfig::default();
-        config.channels[0].multicast_ip = Ipv4Addr::new(224, 0, 0, 1);
-
-        assert!(validate_config(&config).is_err());
-    }
-
-    #[test]
-    fn save_rejects_invalid_audio_profile() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let mut config = AppConfig::default();
-        // 24-bit is now valid; use an unsupported depth instead.
-        config.audio.bit_depth = 8;
-
-        assert!(save_to_path(&config, &path).is_err());
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn rejects_invalid_converter_settings() {
-        let mut config = AppConfig::default();
-        config.converter.volume_db = 99.0;
-
-        assert!(validate_config(&config).is_err());
-    }
-
-    #[test]
-    fn migrates_v2_config_to_current_version() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        // A minimal v2 config with no profiles or active_profile_id fields.
-        let toml = r#"
-version = 2
-input_device_name = "Built-in"
-
-[audio]
-sample_rate = 16000
-channels = 1
-bit_depth = 16
-packet_duration_ms = 20
-
-[ui]
-theme = "auto"
-latch_live = false
-
-[[channels]]
-id = "channel-1"
-name = "General Announcement"
-multicast_ip = "239.10.10.1"
-port = 5004
-enabled = true
-priority = "normal"
-"#;
-        fs::write(&path, toml).unwrap();
-
-        let config = load_from_path(&path).unwrap();
-
-        assert_eq!(config.version, CURRENT_CONFIG_VERSION);
-        assert!(config.profiles.is_empty());
-        assert_eq!(config.active_profile_id, None);
-    }
-
-    #[test]
-    fn rejects_duplicate_profile_ids() {
-        use crate::profiles::{DeviceProfile, NetworkDefaults};
-
-        let make = || DeviceProfile {
-            id: "dup".to_string(),
-            name: "Dup".to_string(),
+    fn sample_profile(id: &str) -> DeviceProfile {
+        DeviceProfile {
+            id: id.into(),
+            name: format!("Profile {id}"),
             vendor: String::new(),
             model: String::new(),
             builtin: false,
@@ -620,82 +468,107 @@ priority = "normal"
                 default_multicast_ip: None,
                 default_port: None,
             },
-        };
-        let config = AppConfig {
-            profiles: vec![make(), make()],
-            ..AppConfig::default()
-        };
-
-        assert!(validate_config(&config).is_err());
+        }
     }
 
     #[test]
-    fn round_trips_global_network_fields() {
+    fn round_trips_config_and_migrates_minimal_v2_toml() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
+        let path = dir.path().join("nested").join("config.toml");
         let config = AppConfig {
             rtp_payload_type: Some(100),
             default_multicast_ip: Some(Ipv4Addr::new(239, 10, 10, 5)),
             default_port: Some(5006),
+            profiles: vec![sample_profile("custom-1")],
+            active_profile_id: Some("custom-1".into()),
             ..AppConfig::default()
         };
-
         save_to_path(&config, &path).unwrap();
-        let loaded = load_from_path(&path).unwrap();
+        assert_eq!(load_from_path(&path).unwrap(), config);
+        assert_eq!(on_disk_version(&path), CURRENT_CONFIG_VERSION);
 
-        assert_eq!(loaded, config);
+        let v2_path = dir.path().join("v2.toml");
+        fs::write(&v2_path, minimal_toml(2, "theme = \"auto\"\n")).unwrap();
+        assert_eq!(on_disk_version(&v2_path), 2);
+        let mut loaded = load_from_path(&v2_path).unwrap();
+        assert_eq!(loaded.version, CURRENT_CONFIG_VERSION);
+        assert_eq!(loaded.converter, ConverterSettings::default());
+        assert!(loaded.profiles.is_empty() && loaded.rtp_payload_type.is_none());
+
+        loaded.version = CURRENT_CONFIG_VERSION + 1;
+        loaded.migrate();
+        assert_eq!(loaded.version, CURRENT_CONFIG_VERSION + 1);
+
+        assert!(toml::from_str::<AppConfig>(&minimal_toml(2, "")).is_err());
+        let bad = dir.path().join("bad.toml");
+        fs::write(&bad, "not toml =").unwrap();
+        assert!(load_from_path(&bad).is_err());
+        assert_eq!(on_disk_version(&bad), 0);
+        assert!(load_from_path(&dir.path().join("missing.toml")).is_err());
     }
 
     #[test]
-    fn v3_config_without_network_fields_defaults_to_none() {
-        let toml = r#"
-version = 3
-input_device_name = "Built-in"
-
-[audio]
-sample_rate = 16000
-channels = 1
-bit_depth = 16
-packet_duration_ms = 20
-
-[ui]
-theme = "auto"
-latch_live = false
-
-[[channels]]
-id = "channel-1"
-name = "General Announcement"
-multicast_ip = "239.10.10.1"
-port = 5004
-enabled = true
-priority = "normal"
-"#;
-        let config: AppConfig = toml::from_str(toml).unwrap();
-
-        assert_eq!(config.rtp_payload_type, None);
-        assert_eq!(config.default_multicast_ip, None);
-        assert_eq!(config.default_port, None);
-        validate_config(&config).unwrap();
-    }
-
-    #[test]
-    fn rejects_bad_global_network_fields() {
-        let bad_payload = AppConfig {
-            rtp_payload_type: Some(50),
-            ..AppConfig::default()
+    fn validate_config_and_converter_reject_all_invalid_bounds() {
+        let check_cfg = |label: &str, f: fn(&mut AppConfig)| {
+            let mut c = AppConfig::default();
+            f(&mut c);
+            assert!(validate_config(&c).is_err(), "{label}");
         };
-        assert!(validate_config(&bad_payload).is_err());
+        check_cfg("blank channel name", |c| c.channels[0].name = "   ".into());
+        check_cfg("channel port 0", |c| c.channels[0].port = 0);
+        check_cfg("non-admin ip", |c| {
+            c.channels[0].multicast_ip = Ipv4Addr::new(224, 0, 0, 1);
+        });
+        check_cfg("bad bit depth", |c| c.audio.bit_depth = 8);
+        check_cfg("dup profile id", |c| {
+            c.profiles = vec![sample_profile("d"), sample_profile("d")];
+        });
+        check_cfg("bad profile", |c| {
+            let mut p = sample_profile("bad");
+            p.network.rtp_payload_type = 10;
+            c.profiles = vec![p];
+        });
+        check_cfg("bad global pt", |c| c.rtp_payload_type = Some(50));
+        check_cfg("zero default port", |c| c.default_port = Some(0));
+        check_cfg("non-admin default ip", |c| {
+            c.default_multicast_ip = Some(Ipv4Addr::new(8, 8, 8, 8));
+        });
 
-        let bad_port = AppConfig {
-            default_port: Some(0),
-            ..AppConfig::default()
-        };
-        assert!(validate_config(&bad_port).is_err());
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nope.toml");
+        let mut bad = AppConfig::default();
+        bad.audio.bit_depth = 8;
+        assert!(save_to_path(&bad, &path).is_err() && !path.exists());
 
-        let bad_ip = AppConfig {
-            default_multicast_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
-            ..AppConfig::default()
+        let ok_conv = ConverterSettings {
+            highpass_hz: Some(20),
+            lowpass_hz: Some(192_000),
+            ..ConverterSettings::default()
         };
-        assert!(validate_config(&bad_ip).is_err());
+        assert!(ok_conv.validate().is_ok());
+
+        let check_conv = |label: &str, f: fn(&mut ConverterSettings)| {
+            let mut s = ConverterSettings::default();
+            f(&mut s);
+            assert!(s.validate().is_err(), "{label}");
+        };
+        check_conv("delay > 60s", |s| s.delay_ms = 60_001);
+        check_conv("vol > 24", |s| s.volume_db = 24.5);
+        check_conv("vol < -60", |s| s.volume_db = -60.5);
+        check_conv("vol NaN", |s| s.volume_db = f32::NAN);
+        check_conv("fade start < 0", |s| s.fade_start_seconds = -0.1);
+        check_conv("fade dur Inf", |s| s.fade_duration_seconds = f32::INFINITY);
+        check_conv("bad rate", |s| s.sample_rate = 22_050);
+        check_conv("bad channels", |s| s.channels = 0);
+        check_conv("blank codec", |s| s.codec = " ".into());
+        check_conv("blank format", |s| s.format = "".into());
+        check_conv("blank map", |s| s.map = "  ".into());
+        check_conv("blank suffix", |s| s.output_suffix = "".into());
+        check_conv("hp < 20", |s| s.highpass_hz = Some(19));
+        check_conv("lp > 192k", |s| s.lowpass_hz = Some(192_001));
+        check_conv("hp >= lp", |s| {
+            s.highpass_hz = Some(5_000);
+            s.lowpass_hz = Some(2_000);
+        });
     }
 }

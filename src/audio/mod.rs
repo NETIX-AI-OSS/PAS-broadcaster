@@ -120,75 +120,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_stereo_to_mono_16k() {
-        let source = vec![0.5, -0.5, 1.0, 1.0];
-        let profile = AudioProfile::default();
-
-        let converted = convert_f32_to_profile(&source, 16_000, 2, profile);
-
-        assert_eq!(converted, vec![0.0, 1.0]);
-    }
-
-    #[test]
-    fn resamples_to_target_rate() {
-        let source = vec![0.0; 48_000];
-        let profile = AudioProfile::default();
-
-        let converted = convert_f32_to_profile(&source, 48_000, 1, profile);
-
-        assert_eq!(converted.len(), 16_000);
-    }
-
-    #[test]
-    fn duplicates_mono_samples_for_stereo_target() {
-        let source = vec![0.25, -0.25];
-        let profile = AudioProfile {
+    fn convert_handles_mixing_clamping_resampling_and_empty_guards() {
+        let mono = AudioProfile::default();
+        assert!(convert_f32_to_profile(&[], 16_000, 1, mono).is_empty());
+        assert!(convert_f32_to_profile(&[0.5], 16_000, 0, mono).is_empty());
+        assert_eq!(
+            convert_f32_to_profile(&[0.5, -0.5, 2.0, 2.0, -3.0, -3.0], 16_000, 2, mono),
+            vec![0.0, 1.0, -1.0]
+        );
+        let stereo = AudioProfile {
             channels: 2,
-            ..AudioProfile::default()
+            ..mono
         };
-
-        let converted = convert_f32_to_profile(&source, 16_000, 1, profile);
-
-        assert_eq!(converted, vec![0.25, 0.25, -0.25, -0.25]);
+        assert_eq!(
+            convert_f32_to_profile(&[0.25, -0.25], 16_000, 1, stereo),
+            vec![0.25, 0.25, -0.25, -0.25]
+        );
+        assert_eq!(
+            convert_f32_to_profile(&[0.0, 1.0], 8_000, 1, mono),
+            vec![0.0, 0.5, 1.0, 1.0]
+        );
+        assert_eq!(
+            convert_f32_to_profile(&[0.0, 0.25, 0.5, 0.75, 1.0, 1.0], 48_000, 1, mono),
+            vec![0.0, 0.75]
+        );
     }
 
     #[test]
-    fn clamps_samples_into_unit_range() {
-        let source = vec![2.0, -2.0];
-        let profile = AudioProfile::default();
-
-        let converted = convert_f32_to_profile(&source, 16_000, 1, profile);
-
-        assert_eq!(converted, vec![1.0, -1.0]);
-    }
-
-    #[test]
-    fn validates_audio_profile_limits() {
-        let mut profile = AudioProfile::default();
-        assert!(profile.validate().is_ok());
-
-        profile.sample_rate = 12_345;
-        assert!(profile.validate().is_err());
-
-        profile = AudioProfile::default();
-        profile.channels = 3;
-        assert!(profile.validate().is_err());
-
-        // Both 16- and 24-bit PCM are supported.
-        profile = AudioProfile::default();
-        profile.bit_depth = 24;
-        assert!(profile.validate().is_ok());
-
-        profile = AudioProfile::default();
-        profile.bit_depth = 8;
-        assert!(profile.validate().is_err());
-
-        profile = AudioProfile::default();
-        profile.bit_depth = 32;
-        assert!(profile.validate().is_err());
-
-        profile = AudioProfile::default();
-        profile.packet_duration_ms = 9;
-        assert!(profile.validate().is_err());
+    fn validates_audio_profile_boundaries_and_packet_sizing() {
+        for sample_rate in SUPPORTED_SAMPLE_RATES {
+            for bit_depth in [16, 24] {
+                let p = AudioProfile {
+                    sample_rate,
+                    channels: 2,
+                    bit_depth,
+                    packet_duration_ms: 20,
+                };
+                assert!(p.validate().is_ok());
+                assert_eq!(p.samples_per_packet(), p.frames_per_packet() * 2);
+            }
+        }
+        let check = |label: &str, f: fn(&mut AudioProfile)| {
+            let mut p = AudioProfile::default();
+            f(&mut p);
+            assert!(p.validate().is_err(), "{label}");
+        };
+        check("bad rate", |p| p.sample_rate = 12_345);
+        check("0 ch", |p| p.channels = 0);
+        check("3 ch", |p| p.channels = 3);
+        check("8-bit", |p| p.bit_depth = 8);
+        check("32-bit", |p| p.bit_depth = 32);
+        check("9ms", |p| p.packet_duration_ms = 9);
+        check("101ms", |p| p.packet_duration_ms = 101);
     }
 }

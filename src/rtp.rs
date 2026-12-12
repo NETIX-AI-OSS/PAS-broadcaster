@@ -100,89 +100,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packet_has_rtp_header_and_big_endian_l16_payload() {
-        let profile = AudioProfile::default();
-        let mut packetizer = RtpPacketizer::new_for_test(profile, 7, 1000, 42);
+    fn l16_packetizes_header_quantization_and_clamping() {
+        let mut packetizer = RtpPacketizer::new_for_test(AudioProfile::default(), 7, 1000, 42);
 
-        // f32 1.0 -> i16 32767 (0x7FFF); -1.0 -> -32767 (0x8001).
-        let packet = packetizer.packetize(&[1.0, -1.0]);
+        let packet = packetizer.packetize(&[1.5, 0.0, -1.5]);
 
+        assert_eq!(packet.len(), 12 + 3 * 2);
         assert_eq!(packet[0], 0x80);
         assert_eq!(packet[1], DYNAMIC_L16_PAYLOAD_TYPE);
         assert_eq!(&packet[2..4], &7u16.to_be_bytes());
         assert_eq!(&packet[4..8], &1000u32.to_be_bytes());
         assert_eq!(&packet[8..12], &42u32.to_be_bytes());
         assert_eq!(&packet[12..14], &i16::MAX.to_be_bytes());
-        assert_eq!(&packet[14..16], &(-i16::MAX).to_be_bytes());
+        assert_eq!(&packet[14..16], &0i16.to_be_bytes());
+        assert_eq!(&packet[16..18], &(-i16::MAX).to_be_bytes());
     }
 
     #[test]
-    fn l24_packetizes_to_three_byte_big_endian() {
+    fn l24_packetizes_three_byte_big_endian_and_masks_payload_type() {
         let profile = AudioProfile {
             bit_depth: 24,
             ..AudioProfile::default()
         };
-        let mut packetizer = RtpPacketizer::new_for_test(profile, 1, 0, 0);
+        let mut default_pt = RtpPacketizer::new(profile);
+        let p = default_pt.packetize(&[1.5, 0.0, -1.5]);
+        assert_eq!(p[1], DYNAMIC_L24_PAYLOAD_TYPE);
+        assert_eq!(p.len(), 12 + 3 * 3);
+        assert_eq!(&p[12..15], &[0x7F, 0xFF, 0xFF]);
+        assert_eq!(&p[15..18], &[0x00, 0x00, 0x00]);
+        assert_eq!(&p[18..21], &[0x80, 0x00, 0x01]);
 
-        let packet = packetizer.packetize(&[1.0, 0.0, -1.0]);
-
-        assert_eq!(packet[1], DYNAMIC_L24_PAYLOAD_TYPE);
-        // Header (12) + 3 samples * 3 bytes.
-        assert_eq!(packet.len(), 12 + 3 * 3);
-        // 24-bit two's complement: 1.0=0x7FFFFF, 0.0=0x000000, -1.0=0x800001.
-        assert_eq!(&packet[12..15], &[0x7F, 0xFF, 0xFF]);
-        assert_eq!(&packet[15..18], &[0x00, 0x00, 0x00]);
-        assert_eq!(&packet[18..21], &[0x80, 0x00, 0x01]);
+        let mut custom = RtpPacketizer::new_for_test(profile, 1, 0, 0).with_payload_type(0xFF);
+        assert_eq!(custom.packetize(&[0.0])[1], 0x7F);
     }
 
     #[test]
-    fn payload_type_can_be_overridden() {
-        let profile = AudioProfile {
-            bit_depth: 24,
-            ..AudioProfile::default()
-        };
-        let mut packetizer = RtpPacketizer::new_for_test(profile, 1, 0, 0).with_payload_type(100);
-
-        let packet = packetizer.packetize(&[0.0]);
-
-        assert_eq!(packet[1], 100);
-    }
-
-    #[test]
-    fn sequence_and_timestamp_advance() {
-        let profile = AudioProfile::default();
-        let mut packetizer = RtpPacketizer::new_for_test(profile, u16::MAX, 1000, 42);
-
-        let first = packetizer.packetize(&[0.1, 0.2, 0.3]);
-        let second = packetizer.packetize(&[0.4, 0.5]);
-
+    fn sequence_and_timestamp_advance_wrap_and_count_frames() {
+        let mono = AudioProfile::default();
+        let mut p = RtpPacketizer::new_for_test(mono, u16::MAX, u32::MAX - 1, 42);
+        let first = p.packetize(&[0.1, 0.2, 0.3]);
+        let empty = p.packetize(&[]);
+        let third = p.packetize(&[0.4]);
         assert_eq!(&first[2..4], &u16::MAX.to_be_bytes());
-        assert_eq!(&second[2..4], &0u16.to_be_bytes());
-        assert_eq!(&second[4..8], &1003u32.to_be_bytes());
-    }
+        assert_eq!(&empty[2..4], &0u16.to_be_bytes());
+        assert_eq!(&empty[4..8], &1u32.to_be_bytes());
+        assert_eq!(empty.len(), 12);
+        assert_eq!(&third[2..4], &1u16.to_be_bytes());
+        assert_eq!(&third[4..8], &1u32.to_be_bytes());
 
-    #[test]
-    fn stereo_timestamp_advances_by_frames_not_samples() {
-        let profile = AudioProfile {
+        let stereo = AudioProfile {
             channels: 2,
             ..AudioProfile::default()
         };
-        let mut packetizer = RtpPacketizer::new_for_test(profile, 1, 5000, 42);
-
-        let first = packetizer.packetize(&[0.1, 0.1, 0.2, 0.2, 0.3, 0.3]);
-        let second = packetizer.packetize(&[0.4, 0.4]);
-
-        assert_eq!(&first[4..8], &5000u32.to_be_bytes());
-        assert_eq!(&second[4..8], &5003u32.to_be_bytes());
-    }
-
-    #[test]
-    fn packet_length_matches_header_plus_l16_payload() {
-        let profile = AudioProfile::default();
-        let mut packetizer = RtpPacketizer::new_for_test(profile, 1, 1, 1);
-
-        let packet = packetizer.packetize(&[0.1, 0.2, 0.3, 0.4, 0.5]);
-
-        assert_eq!(packet.len(), 12 + 5 * 2);
+        let mut sp = RtpPacketizer::new_for_test(stereo, 1, 5000, 42);
+        let s1 = sp.packetize(&[0.1, 0.1, 0.2, 0.2, 0.3, 0.3]);
+        let s2 = sp.packetize(&[0.4, 0.4]);
+        assert_eq!(&s1[4..8], &5000u32.to_be_bytes());
+        assert_eq!(&s2[4..8], &5003u32.to_be_bytes());
     }
 }
