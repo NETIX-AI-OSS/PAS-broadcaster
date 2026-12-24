@@ -34,8 +34,9 @@ Read the "Device Profiles" section of `README.md` before changing `assets/device
 ## Traps
 - Linux builds need ALSA plus the windowing development packages listed in
   `.github/workflows/ci.yml`.
-- The converter downloads an FFmpeg executable at run time on first use (`src/converter.rs`). The
-  tests cover argument building and input guards only; do not assume FFmpeg exists in a sandbox.
+- When a conversion starts and no FFmpeg executable is found, the converter downloads one
+  (`src/converter.rs`). The tests never run or download FFmpeg: they cover argument building,
+  output paths, input guards and formatting helpers. Do not assume FFmpeg exists in a sandbox.
 - Built-in device profiles are compiled in from `assets/device_profiles.toml` and never written
   to the user's `config.toml`. A file that fails to parse makes the app panic at startup.
 - The saved config lives in the per-user OS config directory (`config_path` in `src/config.rs`),
